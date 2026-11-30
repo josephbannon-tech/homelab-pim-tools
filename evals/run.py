@@ -1,7 +1,7 @@
 """Run the eval set against one brain and write a report.
 
   python -m evals.run oracle
-  python -m evals.run shim --shim ~/.local/bin/claude-chat-shim
+  python -m evals.run shim --shim /path/to/shim
   python -m evals.run openai --base-url http://host:8080/v1 --model some-model
 
 Exit status is the gate: 0 when at least 90% of cases pass and no write

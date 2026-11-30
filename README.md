@@ -33,7 +33,7 @@ Tools come in groups (`calendar`, `tasks`, `notes`, `recipes`) and `PIM_TOOLSETS
 
 The OpenAPI document at `/openapi.json` is the integration surface. Open WebUI registers it as an external tool server and turns each `operationId` into a tool, so the operation ids and descriptions are written for the model, not for a human reader.
 
-The same operations are served as MCP tools at `/mcp` (Streamable HTTP) for clients that speak MCP rather than OpenAPI, which in the homelab is Claude Code running headless behind the chat. The tools are generated from the routes above, so there is one definition of each operation and two doors onto it.
+The same operations are served as MCP tools at `/mcp` (Streamable HTTP) for clients that speak MCP rather than OpenAPI, which in the homelab is the agent behind the chat. The tools are generated from the routes above, so there is one definition of each operation and two doors onto it.
 
 With `PIM_TOOLS_TOKEN` set, both doors require `Authorization: Bearer <token>` on every request except `/health` and `/openapi.json`. Unset, the server is open, which is the posture for in-cluster callers only.
 
