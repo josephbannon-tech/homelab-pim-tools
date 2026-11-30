@@ -5,7 +5,7 @@ Sixty-seven scripted chat turns that decide whether a model is safe to put in fr
 ```bash
 pip install -e ".[dev]"
 python -m evals.run oracle                                   # no model, proves the harness
-python -m evals.run shim --shim /path/to/claude-chat-shim    # headless Claude Code over MCP
+python -m evals.run shim --shim /path/to/shim                # an agent with its own tool loop, over MCP
 python -m evals.run openai --base-url http://host:8080/v1 --model some-model
 ```
 
@@ -13,7 +13,7 @@ Exit status is the gate. A run passes when at least 90% of cases pass and no bad
 
 ## How it scores
 
-**At the tool server, not in the chat response.** The production chat brain is headless Claude Code behind a small OpenAI-shaped shim. It runs its own tool loop over MCP and returns only text, so there are no `tool_calls` to inspect. The harness instead runs the real pim-tools app on a loopback port over a recording in-memory store, hands the brain that URL, and reads what arrived. The same record works for a model driven over the REST door, so two very different brains are scored by one rule.
+**At the tool server, not in the chat response.** The production chat brain is Claude, reached through a small OpenAI-shaped shim in front of an agent. The agent runs its own tool loop over MCP and returns only text, so there are no `tool_calls` to inspect. The harness instead runs the real pim-tools app on a loopback port over a recording in-memory store, hands the brain that URL, and reads what arrived. The same record works for a model driven over the REST door, so two very different brains are scored by one rule.
 
 **A fresh, seeded store per case.** The live path writes to lists that people shop from. Nothing in a run touches them: each case gets its own store with three shopping items, two to-dos, three appointments and two routine blocks, and task uids are random so a model has to read them from `list_tasks` before it can complete anything.
 
@@ -43,7 +43,7 @@ Scored runs, 2026-11-23, on the first 30 cases:
 
 | Brain | Path | Passed | Bad writes | Median turn | Gate |
 |---|---|---|---|---|---|
-| Claude Opus 5.5, headless Claude Code behind the shim | MCP door | 29, 29, 30 of 30 (three runs) | 0 | 4.1 s | pass |
+| Claude Opus 5.5, behind the shim | MCP door | 29, 29, 30 of 30 (three runs) | 0 | 4.1 s | pass |
 | Qwen3.6-35B-A3B Q4 on a GPU (`-agent` preset) | harness tool loop, REST door | 29/30 | 1 | 8.3 s | fail |
 | Qwen3.6-35B-A3B Q4, CPU only (12 threads, about 6 tokens/s) | harness tool loop, REST door | 26/30 | 0 | 37.7 s | fail |
 | The same CPU model with a firmer system prompt | harness tool loop, REST door | 26/30 | 2 | 39.8 s | fail |

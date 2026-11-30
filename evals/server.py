@@ -2,7 +2,7 @@
 in-memory store.
 
 Scoring happens here, at the tool server, because a chat front end that runs
-its own tool loop (headless Claude Code over MCP, for one) returns only text.
+its own tool loop (an agent over MCP, for one) returns only text.
 What reached the store is the ground truth for both doors, REST and MCP.
 A call rejected by request validation never reaches the store and is not
 recorded; it changed nothing, and the model saw the error.

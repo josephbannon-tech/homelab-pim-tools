@@ -4,7 +4,7 @@
 however it does in production; the harness only hands it the URL.
 
   ShimBrain      an OpenAI-shaped endpoint that runs its own tool loop over
-                 MCP (headless Claude Code behind a small shim). The harness
+                 MCP (an agent behind a small shim). The harness
                  starts a private copy of the shim pointed at the eval server.
   ToolLoopBrain  a plain OpenAI-compatible model endpoint (llama.cpp and
                  friends). The harness advertises the five operations as
