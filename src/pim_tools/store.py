@@ -11,7 +11,8 @@ start. A retrying LLM cannot create duplicates.
 
 A task list can hold repeating jobs (see repeat.py). For those, list_tasks
 returns the ones due now in the order to do them, and complete_task
-reschedules the job instead of closing it.
+reschedules the job instead of closing it. A plain task on such a list is a
+one-off: it takes a place in that order and closes when it is ticked.
 """
 
 from __future__ import annotations
@@ -21,9 +22,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from typing import Protocol
+from zoneinfo import ZoneInfo
 
 from .models import CalendarInfo, Event, Task
-from .repeat import Job, describe, in_order, settle
+from .repeat import ONE_OFF_NOTICE, ONE_OFF_RANK, Job, describe, in_order, one_off, settle
 
 
 class NotFound(Exception):
@@ -96,6 +98,9 @@ def _now() -> datetime:
 
 
 def _job_task(list_name: str, job: Job, jobs: list[Job], done: bool) -> Task:
+    if job.once:
+        by = job.by.astimezone(ZoneInfo(job.zone)).date() if job.by else None
+        return Task(uid=job.uid, list=list_name, title=job.title, due=by, completed=done)
     return Task(
         uid=job.uid, list=list_name, title=job.title, completed=done, repeats=describe(job, jobs)
     )
@@ -178,6 +183,9 @@ class MemoryStore:
     colours: dict[str, str] = field(default_factory=dict)  # calendar -> #rrggbb
     background: tuple[str, ...] = ("routine",)
     jobs: dict[str, Job] = field(default_factory=dict)  # repeating jobs, by task uid
+    one_offs: dict[str, Job] = field(default_factory=dict)  # one-offs among them, by task uid
+    one_off_rank: float = ONE_OFF_RANK
+    one_off_notice: timedelta = ONE_OFF_NOTICE
     clock: Callable[[], datetime] = _now
 
     def task_lists(self) -> list[str]:
@@ -211,7 +219,29 @@ class MemoryStore:
         return job
 
     def _jobs(self, list_name: str) -> list[Job]:
-        return [self.jobs[t.uid] for t in self.tasks.get(list_name, []) if t.uid in self.jobs]
+        """The list's repeating jobs and, when it has any, its plain tasks as
+        one-offs. A list with no repeating jobs is a plain list."""
+        items = self.tasks.get(list_name, [])
+        jobs = [self.jobs[t.uid] for t in items if t.uid in self.jobs]
+        if not jobs:
+            return []
+        for t in items:
+            if t.uid in self.jobs:
+                continue
+            job = self.one_offs.get(t.uid)
+            if job is None:
+                job = self.one_offs[t.uid] = one_off(
+                    t.uid,
+                    t.title,
+                    self.clock(),
+                    t.due,
+                    rank=self.one_off_rank,
+                    notice=self.one_off_notice,
+                )
+            if t.completed and job.done_at is None:
+                job.done_at = self.clock()
+            jobs.append(job)
+        return jobs
 
     def sweep(self, list_name: str) -> int:
         return len(settle(self._jobs(list_name), self.clock()))
@@ -222,7 +252,8 @@ class MemoryStore:
             raise NotFound(list_name)
         jobs = self._jobs(list_name)
         settle(jobs, self.clock())
-        plain = [t for t in items if t.uid not in self.jobs]
+        seen = {j.uid for j in jobs}
+        plain = [t for t in items if t.uid not in seen]
         return _job_view(list_name, jobs, self.clock(), include_completed) + [
             t for t in plain if include_completed or not t.completed
         ]
@@ -377,6 +408,8 @@ class CalDAVStore:
         calendar: str = "personal",
         extra_calendars: tuple[str, ...] = (),
         background: tuple[str, ...] = ("routine",),
+        one_off_rank: float = ONE_OFF_RANK,
+        one_off_notice: timedelta = ONE_OFF_NOTICE,
     ):
         import caldav  # imported lazily so the API tests need no CalDAV stack
 
@@ -385,6 +418,8 @@ class CalDAVStore:
         self._event_calendar_name = calendar
         self._calendars = (calendar, *extra_calendars)
         self._background = background
+        self._one_off_rank = one_off_rank
+        self._one_off_notice = one_off_notice
 
     # -- helpers
     def _calendar(self, name: str):
@@ -477,6 +512,50 @@ class CalDAVStore:
             on=_unescape(str(vt.get("x-chore-on"))) if vt.get("x-chore-on") else None,
         )
 
+    def _one_off_from(self, todo, now: datetime) -> Job:
+        """A plain task on a list of jobs, read as a one-off. It keeps its own
+        DUE and status; only its place in the order is ever written back."""
+        vt = todo.icalendar_component
+        added = vt.get("created") or vt.get("dtstamp")
+        added = added.dt if added is not None else now
+        if not isinstance(added, datetime):
+            added = datetime.combine(added, datetime.min.time())
+        by = vt.get("due")
+        by = by.dt if by is not None else None
+        if isinstance(by, datetime):
+            by = _aware(by).astimezone(ZoneInfo("Europe/London")).date()
+        done_at = None
+        if str(vt.get("status", "")).upper() == "COMPLETED":
+            stamp = vt.get("completed")
+            done_at = _aware(stamp.dt) if stamp is not None else now
+        rank = vt.get("x-chore-rank")
+        pos = vt.get("x-apple-sort-order")
+        job = one_off(
+            str(vt.get("uid")),
+            str(vt.get("summary", "")),
+            _aware(added),
+            by,
+            done_at,
+            float(str(rank)) if rank is not None else self._one_off_rank,
+            self._one_off_notice,
+        )
+        job.position = int(str(pos)) if pos is not None and str(pos).isdigit() else None
+        return job
+
+    @staticmethod
+    def _write_position(todo, job: Job) -> None:
+        """Store a one-off's place in the order and nothing else."""
+        from caldav.lib import error as caldav_error
+
+        vt = todo.icalendar_component
+        vt.pop("x-apple-sort-order", None)
+        if job.position is not None:
+            vt.add("x-apple-sort-order", str(job.position))
+        try:
+            todo.save()
+        except caldav_error.ETagMismatchError:
+            pass  # edited on a phone meanwhile; the next pass settles it
+
     @staticmethod
     def _write_job(todo, job: Job, now: datetime) -> None:
         """Store a job as open, due at job.due. A future DTSTART is what task
@@ -509,10 +588,16 @@ class CalDAVStore:
         """(jobs, the other todos, how many jobs were rewritten)."""
         todos = self._calendar(list_name).todos(include_completed=True)
         pairs = [(t, self._job_from(t, now)) for t in todos]
+        if any(j is not None for _, j in pairs):  # a list of jobs: the rest are one-offs
+            pairs = [(t, j or self._one_off_from(t, now)) for t, j in pairs]
         jobs = [j for _, j in pairs if j is not None]
         changed = settle(jobs, now)
         for todo, job in pairs:
-            if job is not None and job.uid in changed:
+            if job is None or job.uid not in changed:
+                continue
+            if job.once:
+                self._write_position(todo, job)
+            else:
                 self._write_job(todo, job, now)
         return jobs, [t for t, j in pairs if j is None], len(changed)
 

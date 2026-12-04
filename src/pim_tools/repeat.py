@@ -17,6 +17,12 @@ appears that long before the date, climbs over that notice, and reaches the
 top on the day itself. Ticking it schedules the next date from the rule, not
 from when it was done, so a birthday ticked late does not drift.
 
+A list of jobs can also hold one-off tasks (`once`): things to do a single
+time, kept on the same list because that is the list its owner looks at. They
+share one slot in the order, oldest first, and are always shown. One with a
+deadline (`by`) climbs over the notice before it (`every`) and tops the list
+on the day. Ticking one closes it for good.
+
 Two links between jobs:
   after   the job waits, hidden, until the named job is done, then comes due
           one interval later (wash, then hang out an hour after)
@@ -30,7 +36,7 @@ from __future__ import annotations
 
 import itertools
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from dateutil.rrule import rrulestr
@@ -38,23 +44,48 @@ from dateutil.rrule import rrulestr
 # Where a chained job sits while it waits for the job before it.
 WAITING = datetime(2099, 1, 1, tzinfo=UTC)
 
+# One-off tasks: the slot they share in the order, and how long before a
+# deadline one starts to climb. An item's own rank, if it has one, wins.
+ONE_OFF_RANK = 8.5
+ONE_OFF_NOTICE = timedelta(days=7)
+
 
 @dataclass
 class Job:
     uid: str
     title: str
-    rank: int
-    every: timedelta
-    due: datetime
+    rank: float
+    every: timedelta  # the interval; for a fixed-date job or a one-off, the notice
+    due: datetime  # for a one-off, when it was added
     after: str | None = None
     resets: str | None = None
     done_at: datetime | None = None  # ticked, not yet rescheduled
     position: int | None = None  # the stored display order
     on: str | None = None  # an RRULE: the job is fixed to these dates
     zone: str = "Europe/London"  # whose midnight a fixed date starts at
+    once: bool = False  # a one-off task: shown until ticked, then closed
+    by: datetime | None = None  # a one-off's deadline, if it has one
 
     def is_due(self, now: datetime) -> bool:
+        if self.once:
+            return self.done_at is None
         return self.due <= now
+
+
+def one_off(
+    uid: str,
+    title: str,
+    added: datetime,
+    by: date | None = None,
+    done_at: datetime | None = None,
+    rank: float = ONE_OFF_RANK,
+    notice: timedelta = ONE_OFF_NOTICE,
+    zone: str = "Europe/London",
+) -> Job:
+    """A one-off task as a job. A deadline is a day: it starts at local
+    midnight, so the task is first on the list for the whole of that day."""
+    at = datetime.combine(by, time.min, tzinfo=ZoneInfo(zone)) if by else None
+    return Job(uid, title, rank, notice, added, done_at=done_at, zone=zone, once=True, by=at)
 
 
 def _dates(job: Job):
@@ -83,14 +114,17 @@ def next_due(job: Job, done: datetime) -> datetime:
 
 
 def effective_rank(job: Job, now: datetime) -> float:
-    late = (now - job.due) / job.every
+    if job.once and job.by is None:
+        return job.rank
+    start = job.by - job.every if job.once else job.due
+    late = (now - start) / job.every
     return job.rank * (1.0 - min(max(late, 0.0), 1.0))
 
 
 def in_order(jobs: list[Job], now: datetime) -> list[Job]:
     """The jobs that are due, first one first."""
     due = [j for j in jobs if j.is_due(now)]
-    return sorted(due, key=lambda j: (effective_rank(j, now), j.rank))
+    return sorted(due, key=lambda j: (effective_rank(j, now), j.rank, j.due))
 
 
 def settle(jobs: list[Job], now: datetime) -> set[str]:
@@ -98,7 +132,8 @@ def settle(jobs: list[Job], now: datetime) -> set[str]:
     display order into line. Returns the uids whose stored form changed."""
     by_uid = {j.uid: j for j in jobs}
     changed: set[str] = set()
-    ticked = sorted((j for j in jobs if j.done_at), key=lambda j: j.done_at)
+    # A ticked one-off stays ticked: there is no next turn to schedule.
+    ticked = sorted((j for j in jobs if j.done_at and not j.once), key=lambda j: j.done_at)
     for job in ticked:
         done, job.done_at = job.done_at, None
         if job.on:
