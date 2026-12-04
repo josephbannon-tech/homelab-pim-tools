@@ -138,7 +138,7 @@ def test_ticking_a_job_twice_does_not_push_it_out_twice(world):
     assert store.jobs[hoover.uid].due == T0 + 7 * DAY
 
 
-def test_plain_tasks_on_the_same_list_are_untouched(world):
+def test_a_plain_task_on_the_same_list_is_listed_among_the_jobs(world):
     client, store, _ = world
     store.add_job("chores", "Hoover", 7 * DAY, rank=5)
     client.post("/tasks", json={"list": "chores", "title": "Buy bin bags"})

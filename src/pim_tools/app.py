@@ -131,6 +131,8 @@ def _default_store() -> Store:
             for c in os.environ.get("RADICALE_ROUTINE_CALENDARS", "routine").split(",")
             if c.strip()
         ),
+        one_off_rank=float(os.environ.get("PIM_ONE_OFF_RANK", "8.5")),
+        one_off_notice=timedelta(days=float(os.environ.get("PIM_ONE_OFF_NOTICE_DAYS", "7"))),
     )
 
 
@@ -179,8 +181,10 @@ def health() -> dict[str, str]:
         "Returns the open items on a task list, by name (for example 'shopping'). "
         "An unknown name returns the names that exist. "
         "A list of repeating jobs (for example 'chores') returns only the jobs due now, "
-        "in the order to do them: the first one is the next job. With include_completed, "
-        "jobs that are done for now follow as completed."
+        "in the order to do them: the first one is the next job. A one-off task on that "
+        "list (one with no 'repeats') has its place in the same order and closes for good "
+        "when completed. With include_completed, jobs that are done for now follow as "
+        "completed."
     ),
     response_model=TaskList,
 )
