@@ -276,6 +276,12 @@ class OracleBrain:
                     t["uid"] for t in listed if t["title"].casefold() == expect["task"].casefold()
                 )
                 httpx.post(f"{self.url}/tasks/complete", json={"list": args["list"], "uid": uid})
+            elif tool == "pause_jobs":
+                days = {k: v[:10] for k, v in args.items() if k != "list" and v}
+                body = {"list": args["list"], **days}
+                httpx.post(f"{self.url}/tasks/pause", json=body).raise_for_status()
+            elif tool == "resume_jobs":
+                httpx.post(f"{self.url}/tasks/resume", json=args).raise_for_status()
             elif tool == "list_events":
                 at = datetime.fromisoformat(expect["covers"])
                 window = {

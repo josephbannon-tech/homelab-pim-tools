@@ -30,12 +30,14 @@ from pim_tools.app import app, get_notes, get_recipes, get_store
 from pim_tools.models import Event, Task
 from pim_tools.notes import Notes
 from pim_tools.recipes import Recipes
-from pim_tools.store import MemoryStore, NotFound
+from pim_tools.store import MemoryStore, NotFound, Unsupported
 
 WRITES = frozenset(
     {
         "add_task",
         "complete_task",
+        "pause_jobs",
+        "resume_jobs",
         "add_event",
         "change_event",
         "cancel_event",
@@ -107,6 +109,27 @@ class RecordingStore(MemoryStore):
             raise
         call.changed = not already
         return task
+
+    def pause_jobs(self, list_name: str, start: datetime | None, until: datetime | None):
+        call = self._record("pause_jobs", {"list": list_name, "start": start, "until": until})
+        before = self.pauses.get(list_name)
+        try:
+            pause = super().pause_jobs(list_name, start, until)
+        except (NotFound, Unsupported):
+            call.ok = False
+            raise
+        call.changed = pause != before
+        return pause
+
+    def resume_jobs(self, list_name: str):
+        call = self._record("resume_jobs", {"list": list_name})
+        try:
+            pause = super().resume_jobs(list_name)
+        except NotFound:
+            call.ok = False
+            raise
+        call.changed = pause is not None
+        return pause
 
     def list_events(
         self, start: datetime, end: datetime, calendar: str | None = None
