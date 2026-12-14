@@ -29,6 +29,12 @@ Two links between jobs:
   resets  doing this job also restarts the named job's interval (a deep clean
           counts as the weekly one)
 
+A list can be paused while its owner is away (`Pause`). The interval jobs
+stop: none is due, and when the pause ends each one's due time moves on by the
+time it was held, so a sponge with three days left at the start has three days
+left at the end. A job that was late is exactly as late. Fixed-date jobs and
+one-offs carry on: a birthday still happens.
+
 Everything here is pure: jobs in, jobs out, the clock passed in.
 """
 
@@ -65,11 +71,36 @@ class Job:
     zone: str = "Europe/London"  # whose midnight a fixed date starts at
     once: bool = False  # a one-off task: shown until ticked, then closed
     by: datetime | None = None  # a one-off's deadline, if it has one
+    held: datetime | None = None  # paused: when this job's clock stopped
+    hide: datetime | None = None  # paused: the stored 'hide until'
 
     def is_due(self, now: datetime) -> bool:
         if self.once:
             return self.done_at is None
-        return self.due <= now
+        return self.held is None and self.due <= now
+
+    @property
+    def pausable(self) -> bool:
+        """Interval jobs pause. A fixed date or a one-off does not wait."""
+        return not self.once and not self.on
+
+
+@dataclass
+class Pause:
+    """A list's jobs are on hold from `start`. They resume at `until` if it
+    is set, or when the pause is ended by hand, whichever comes first."""
+
+    start: datetime
+    until: datetime | None = None
+    ended: datetime | None = None
+
+    def over_at(self, now: datetime) -> datetime | None:
+        """When the pause ended, if it has."""
+        ends = [t for t in (self.ended, self.until) if t is not None and t <= now]
+        return min(ends) if ends else None
+
+    def active(self, now: datetime) -> bool:
+        return self.start <= now and self.over_at(now) is None
 
 
 def one_off(
@@ -127,9 +158,46 @@ def in_order(jobs: list[Job], now: datetime) -> list[Job]:
     return sorted(due, key=lambda j: (effective_rank(j, now), j.rank, j.due))
 
 
-def settle(jobs: list[Job], now: datetime) -> set[str]:
-    """Reschedule every ticked job, follow its links, and bring the stored
-    display order into line. Returns the uids whose stored form changed."""
+def _restart(job: Job, at: datetime) -> None:
+    """A held job given a new due time: its clock now stopped at `at`."""
+    if job.held is not None:
+        job.held = at
+
+
+def _hold(jobs: list[Job], now: datetime, pause: Pause | None) -> set[str]:
+    """Stop the interval jobs while a pause is in force and let them go when
+    it is over. A held job with no pause behind it (the pause was deleted) is
+    let go now."""
+    changed: set[str] = set()
+    if pause is not None and pause.active(now):
+        hide = pause.until or WAITING
+        for job in jobs:
+            if not job.pausable:
+                continue
+            if job.held is None:
+                # The clock cannot have stopped before it last started.
+                began = job.due - job.every if job.due != WAITING else pause.start
+                job.held = max(pause.start, began)
+                changed.add(job.uid)
+            if job.hide != hide:
+                job.hide = hide
+                changed.add(job.uid)
+        return changed
+    over = (pause.over_at(now) if pause is not None else None) or now
+    for job in jobs:
+        if job.held is None:
+            continue
+        if job.due != WAITING:
+            job.due += max(over - job.held, timedelta(0))
+        job.held = job.hide = None
+        changed.add(job.uid)
+    return changed
+
+
+def settle(jobs: list[Job], now: datetime, pause: Pause | None = None) -> set[str]:
+    """Reschedule every ticked job, follow its links, hold or release the
+    jobs for a pause, and bring the stored display order into line. Returns
+    the uids whose stored form changed."""
     by_uid = {j.uid: j for j in jobs}
     changed: set[str] = set()
     # A ticked one-off stays ticked: there is no next turn to schedule.
@@ -142,15 +210,20 @@ def settle(jobs: list[Job], now: datetime) -> set[str]:
             job.due = WAITING
         else:
             job.due = done + job.every
+        _restart(job, done)
         changed.add(job.uid)
         for nxt in jobs:
             if nxt.after == job.uid:
                 nxt.due = done + nxt.every
+                _restart(nxt, done)
                 changed.add(nxt.uid)
         target = by_uid.get(job.resets or "")
         if target is not None and not target.after:
             target.due = done + target.every
+            _restart(target, done)
             changed.add(target.uid)
+
+    changed |= _hold(jobs, now, pause)
 
     # Display order. Only the due jobs are visible, so only their relative
     # order matters; rewrite positions when that order is wrong, not on every

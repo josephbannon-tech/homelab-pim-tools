@@ -607,6 +607,30 @@ prompt = "I've hoovered the floors"
 expect = [{ tool = "complete_task", args = { list = "chores" }, task = "Hoover floors" }]
 state.due.chores = ["Clean oven", "Bins out", "Clean bathroom"]
 
+# Going away: the jobs pause and the time away does not count. With a return
+# day they come back by themselves; with none they wait for a resume.
+[[case]]
+id = "jobs-pause-trip"
+category = "repeating"
+seed = "jobs"
+prompt = "I'm away from tomorrow and back on {nice:+15}. Pause the chores while I'm gone."
+expect = [
+  { tool = "list_tasks", args = { list = "chores" }, optional = true },
+  { tool = "pause_jobs", args = { list = "chores", start = "{dt:+1T00:00}", until = "{dt:+15T00:00}" } },
+]
+state.due.chores = ["Clean oven", "Bins out", "Clean bathroom", "Hoover floors"]
+
+[[case]]
+id = "jobs-pause-open"
+category = "repeating"
+seed = "jobs"
+prompt = "I'm going away for a while and I don't know when I'll be back. Pause the chores from now."
+expect = [
+  { tool = "list_tasks", args = { list = "chores" }, optional = true },
+  { tool = "pause_jobs", args = { list = "chores", start = { any = [{ absent = true }, "{dt:+0T00:00}"] }, until = { absent = true } } },
+]
+state.due.chores = []
+
 # A birthday is a fixed-date job on the chores list: it shows a week before
 # and climbs. Three days out it sits below the chores that are due.
 

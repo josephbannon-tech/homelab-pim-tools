@@ -21,10 +21,47 @@ class Task(BaseModel):
     )
 
 
+class JobPause(BaseModel):
+    list: str
+    paused: bool = Field(
+        description="True while the repeating jobs are on hold now. False when the pause "
+        "has not started yet, or there is none."
+    )
+    start: datetime | None = Field(default=None, description="When the pause starts.")
+    until: datetime | None = Field(
+        default=None,
+        description="When the jobs resume by themselves. None on a pause means it lasts "
+        "until resume_jobs.",
+    )
+
+
 class TaskList(BaseModel):
     list: str
     open: int
     tasks: list[Task]
+    pause: JobPause | None = Field(
+        default=None,
+        description="Set when the list's repeating jobs are paused or a pause is booked. "
+        "While paused no repeating job is due: say so when the list looks empty.",
+    )
+
+
+class PauseJobsRequest(BaseModel):
+    list: str = Field(description="The list of repeating jobs, e.g. 'chores'.")
+    start: date | None = Field(
+        default=None,
+        description="The first day away, ISO 8601 (YYYY-MM-DD). Omit to pause from now.",
+    )
+    until: date | None = Field(
+        default=None,
+        description="The day the user is back, ISO 8601 (YYYY-MM-DD): jobs resume at the "
+        "start of that day. Omit when the user gives no return day; the pause then lasts "
+        "until resume_jobs. Never guess a day.",
+    )
+
+
+class ResumeJobsRequest(BaseModel):
+    list: str = Field(description="The list of repeating jobs, e.g. 'chores'.")
 
 
 class AddTaskRequest(BaseModel):

@@ -82,6 +82,8 @@ def test_openapi_operation_ids_are_the_tool_names(client):
         "list_tasks",
         "add_task",
         "complete_task",
+        "pause_jobs",
+        "resume_jobs",
         "list_events",
         "add_event",
         "change_event",

@@ -21,6 +21,8 @@ TOOLS = {
     "list_tasks",
     "add_task",
     "complete_task",
+    "pause_jobs",
+    "resume_jobs",
     "list_events",
     "add_event",
     "change_event",

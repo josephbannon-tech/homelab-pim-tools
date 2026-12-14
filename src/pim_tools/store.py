@@ -13,6 +13,10 @@ A task list can hold repeating jobs (see repeat.py). For those, list_tasks
 returns the ones due now in the order to do them, and complete_task
 reschedules the job instead of closing it. A plain task on such a list is a
 one-off: it takes a place in that order and closes when it is ticked.
+
+A list of jobs can be paused (pause_jobs, resume_jobs). In CalDAV the pause is
+itself a task on the list, so it shows on the phone and ticking it there ends
+the pause; each held job carries when its clock stopped.
 """
 
 from __future__ import annotations
@@ -25,7 +29,17 @@ from typing import Protocol
 from zoneinfo import ZoneInfo
 
 from .models import CalendarInfo, Event, Task
-from .repeat import ONE_OFF_NOTICE, ONE_OFF_RANK, Job, describe, in_order, one_off, settle
+from .repeat import (
+    ONE_OFF_NOTICE,
+    ONE_OFF_RANK,
+    WAITING,
+    Job,
+    Pause,
+    describe,
+    in_order,
+    one_off,
+    settle,
+)
 
 
 class NotFound(Exception):
@@ -42,6 +56,12 @@ class Store(Protocol):
     def add_task(self, list_name: str, title: str, due: date | None) -> tuple[Task, bool]: ...
     def complete_task(self, list_name: str, uid: str) -> Task: ...
     def sweep(self, list_name: str) -> int: ...
+    def pause_jobs(
+        self, list_name: str, start: datetime | None, until: datetime | None
+    ) -> Pause: ...
+    def resume_jobs(self, list_name: str) -> Pause | None: ...
+    def pause_of(self, list_name: str) -> Pause | None: ...
+    def now(self) -> datetime: ...
     def list_events(
         self, start: datetime, end: datetime, calendar: str | None = None
     ) -> list[Event]: ...
@@ -95,6 +115,28 @@ def _unescape(text: str) -> str:
 
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+def _next_pause(
+    current: Pause | None, now: datetime, start: datetime | None, until: datetime | None
+) -> Pause:
+    """The pause a request asks for. One already in force keeps its start:
+    only its end can move. Times are whole seconds, which is what is stored."""
+    start = _utc(start).replace(microsecond=0) if start else now.replace(microsecond=0)
+    if current is not None and current.active(now):
+        start = current.start
+    if until is not None:
+        until = _utc(until).replace(microsecond=0)
+        if until <= max(start, now):
+            raise Unsupported("the day the jobs resume must be after the pause starts, and ahead")
+    return Pause(start, until)
+
+
+def _pause_title(pause: Pause, zone: str = "Europe/London") -> str:
+    if pause.until is None:
+        return "Jobs paused (tick to resume)"
+    day = pause.until.astimezone(ZoneInfo(zone))
+    return f"Jobs paused until {day.day} {day:%B} (tick to resume now)"
 
 
 def _job_task(list_name: str, job: Job, jobs: list[Job], done: bool) -> Task:
@@ -186,10 +228,45 @@ class MemoryStore:
     one_offs: dict[str, Job] = field(default_factory=dict)  # one-offs among them, by task uid
     one_off_rank: float = ONE_OFF_RANK
     one_off_notice: timedelta = ONE_OFF_NOTICE
+    pauses: dict[str, Pause] = field(default_factory=dict)  # by list name
     clock: Callable[[], datetime] = _now
 
     def task_lists(self) -> list[str]:
         return sorted(self.tasks)
+
+    def _settle(self, list_name: str) -> tuple[list[Job], int]:
+        jobs, now = self._jobs(list_name), self.clock()
+        pause = self.pauses.get(list_name)
+        changed = settle(jobs, now, pause)
+        if pause is not None and pause.over_at(now) is not None:
+            del self.pauses[list_name]
+        return jobs, len(changed)
+
+    def pause_jobs(self, list_name: str, start: datetime | None, until: datetime | None) -> Pause:
+        if list_name not in self.tasks:
+            raise NotFound(list_name)
+        if not self._settle(list_name)[0]:
+            raise Unsupported(f"{list_name} has no repeating jobs to pause")
+        pause = _next_pause(self.pauses.get(list_name), self.clock(), start, until)
+        self.pauses[list_name] = pause
+        self._settle(list_name)
+        return pause
+
+    def resume_jobs(self, list_name: str) -> Pause | None:
+        if list_name not in self.tasks:
+            raise NotFound(list_name)
+        self._settle(list_name)
+        pause = self.pauses.get(list_name)
+        if pause is not None:
+            pause.ended = self.clock()
+            self._settle(list_name)
+        return pause
+
+    def pause_of(self, list_name: str) -> Pause | None:
+        return self.pauses.get(list_name)
+
+    def now(self) -> datetime:
+        return self.clock()
 
     def add_job(
         self,
@@ -244,14 +321,13 @@ class MemoryStore:
         return jobs
 
     def sweep(self, list_name: str) -> int:
-        return len(settle(self._jobs(list_name), self.clock()))
+        return self._settle(list_name)[1]
 
     def list_tasks(self, list_name: str, include_completed: bool = False) -> list[Task]:
         items = self.tasks.get(list_name)
         if items is None:
             raise NotFound(list_name)
-        jobs = self._jobs(list_name)
-        settle(jobs, self.clock())
+        jobs, _ = self._settle(list_name)
         seen = {j.uid for j in jobs}
         plain = [t for t in items if t.uid not in seen]
         return _job_view(list_name, jobs, self.clock(), include_completed) + [
@@ -275,7 +351,7 @@ class MemoryStore:
                     job = self.jobs[uid]
                     if job.is_due(now):  # ticking a job that is not due changes nothing
                         job.done_at = now
-                        settle(jobs, now)
+                        settle(jobs, now, self.pauses.get(list_name))
                     return _job_task(list_name, job, jobs, True)
                 t.completed = True
                 return t
@@ -420,6 +496,8 @@ class CalDAVStore:
         self._background = background
         self._one_off_rank = one_off_rank
         self._one_off_notice = one_off_notice
+        # each list's pause task and what it says, as last read
+        self._markers: dict[str, tuple[object, Pause]] = {}
 
     # -- helpers
     def _calendar(self, name: str):
@@ -499,7 +577,11 @@ class CalDAVStore:
             stamp = vt.get("completed")
             done_at = _aware(stamp.dt) if stamp is not None else now
         pos = vt.get("x-apple-sort-order")
+        held = vt.get("x-chore-held")
+        hide = vt.get("dtstart").dt if held and vt.get("dtstart") is not None else None
         return Job(
+            held=datetime.strptime(str(held), _STAMP).replace(tzinfo=UTC) if held else None,
+            hide=_aware(hide) if isinstance(hide, datetime) else None,
             uid=str(vt.get("uid")),
             title=str(vt.get("summary", "")),
             rank=int(str(vt.get("x-chore-rank", "999"))),
@@ -568,12 +650,16 @@ class CalDAVStore:
             "percent-complete",
             "dtstart",
             "x-chore-due",
+            "x-chore-held",
             "x-apple-sort-order",
         ):
             vt.pop(gone, None)
         vt["status"] = "NEEDS-ACTION"
         vt.add("x-chore-due", job.due.strftime(_STAMP))
-        if job.due > now:
+        if job.held is not None:  # paused: hidden until the pause ends
+            vt.add("x-chore-held", job.held.strftime(_STAMP))
+            vt.add("dtstart", job.hide or WAITING)
+        elif job.due > now:
             vt.add("dtstart", job.due)
         if job.position is not None:
             vt.add("x-apple-sort-order", str(job.position))
@@ -584,14 +670,56 @@ class CalDAVStore:
             # the next pass reads it fresh and settles it then.
             pass
 
+    # -- a pause is a task on the list: X-CHORE-PAUSE is when it starts,
+    # X-CHORE-RESUME when it ends by itself, and ticking it ends it now
+    @staticmethod
+    def _pause_from(todo, now: datetime) -> Pause | None:
+        vt = todo.icalendar_component
+        start = vt.get("x-chore-pause")
+        if start is None:
+            return None
+        until = vt.get("x-chore-resume")
+        ended = None
+        if str(vt.get("status", "")).upper() == "COMPLETED":
+            stamp = vt.get("completed")
+            ended = _aware(stamp.dt) if stamp is not None else now
+        return Pause(
+            datetime.strptime(str(start), _STAMP).replace(tzinfo=UTC),
+            datetime.strptime(str(until), _STAMP).replace(tzinfo=UTC) if until else None,
+            ended,
+        )
+
+    @staticmethod
+    def _write_pause(cal, todo, pause: Pause, now: datetime):
+        """Create the pause task, or rewrite the one there. It sorts first,
+        and one that has not started is hidden until it does."""
+        if todo is None:
+            todo = cal.save_todo(summary=_pause_title(pause), uid=str(uuid.uuid4()))
+        vt = todo.icalendar_component
+        for gone in ("x-chore-pause", "x-chore-resume", "dtstart", "x-apple-sort-order"):
+            vt.pop(gone, None)
+        vt["summary"] = _pause_title(pause)
+        vt.add("x-chore-pause", pause.start.strftime(_STAMP))
+        if pause.until is not None:
+            vt.add("x-chore-resume", pause.until.strftime(_STAMP))
+        if pause.start > now:
+            vt.add("dtstart", pause.start)
+        vt.add("x-apple-sort-order", "0")
+        todo.save()
+        return todo
+
     def _settled(self, list_name: str, now: datetime) -> tuple[list[Job], list, int]:
         """(jobs, the other todos, how many jobs were rewritten)."""
         todos = self._calendar(list_name).todos(include_completed=True)
+        marks = [(t, p) for t in todos if (p := self._pause_from(t, now)) is not None]
+        mark, pause = marks[0] if marks else (None, None)
+        todos = [t for t in todos if "x-chore-pause" not in t.icalendar_component]
         pairs = [(t, self._job_from(t, now)) for t in todos]
         if any(j is not None for _, j in pairs):  # a list of jobs: the rest are one-offs
             pairs = [(t, j or self._one_off_from(t, now)) for t, j in pairs]
         jobs = [j for _, j in pairs if j is not None]
-        changed = settle(jobs, now)
+        held = any(j.held is not None for j in jobs)
+        changed = settle(jobs, now, pause)
         for todo, job in pairs:
             if job is None or job.uid not in changed:
                 continue
@@ -599,7 +727,58 @@ class CalDAVStore:
                 self._write_position(todo, job)
             else:
                 self._write_job(todo, job, now)
+        # A finished pause is removed one pass after its jobs were let go: a
+        # job whose write lost to a phone edit is then still held, and is let
+        # go again from the same end time.
+        if pause is not None and pause.over_at(now) is not None and not held:
+            mark.delete()
+            mark = pause = None
+        self._markers.pop(list_name, None)
+        if pause is not None:
+            self._markers[list_name] = (mark, pause)
         return jobs, [t for t, j in pairs if j is None], len(changed)
+
+    def pause_jobs(self, list_name: str, start: datetime | None, until: datetime | None) -> Pause:
+        cal = self._calendar(list_name)
+        now = _now()
+        jobs, _, _ = self._settled(list_name, now)
+        if not any(not j.once for j in jobs):
+            raise Unsupported(f"{list_name} has no repeating jobs to pause")
+        mark, current = self._markers.get(list_name, (None, None))
+        if current is not None and current.over_at(now) is not None:
+            mark.delete()  # ended, its jobs let go just now: start afresh
+            mark = current = None
+        pause = _next_pause(current, now, start, until)
+        self._write_pause(cal, mark, pause, now)
+        self._settled(list_name, now)
+        return pause
+
+    def resume_jobs(self, list_name: str) -> Pause | None:
+        now = _now()
+        self._settled(list_name, now)
+        mark, pause = self._markers.get(list_name, (None, None))
+        if pause is None or pause.over_at(now) is not None:
+            return None
+        if pause.start > now:  # not begun: nothing is held, so it just goes
+            mark.delete()
+            self._markers.pop(list_name, None)
+        else:
+            vt = mark.icalendar_component
+            vt["status"] = "COMPLETED"
+            vt.pop("completed", None)
+            vt.add("completed", now)
+            mark.save()
+            self._settled(list_name, now)
+        pause.ended = now
+        return pause
+
+    def pause_of(self, list_name: str) -> Pause | None:
+        """The list's pause, in force or still to come, as last read."""
+        pause = self._markers.get(list_name, (None, None))[1]
+        return pause if pause is not None and pause.over_at(_now()) is None else None
+
+    def now(self) -> datetime:
+        return _now()
 
     def sweep(self, list_name: str) -> int:
         return self._settled(list_name, _now())[2]

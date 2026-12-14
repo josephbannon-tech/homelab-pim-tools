@@ -182,3 +182,62 @@ def test_one_day_of_a_series_roundtrip(store):
     assert changed and not e.recurring and e.start == start + hour
     assert store.cancel_event(name, one.uid, start + hour).uid == one.uid
     assert all(x.uid != one.uid for x in store.list_events(start - hour, start + 3 * hour))
+
+
+def test_pause_roundtrip(store):
+    """A pause is stored as a task on the list, a held job hides until it
+    ends, and ticking the pause the way a phone does lets the job go with the
+    time held added on."""
+    from icalendar import Calendar, Todo
+
+    lst = os.environ.get("RADICALE_TEST_LIST", "pim-tools-test")
+    cal = store._calendar(lst)
+    tag = uuid.uuid4().hex[:6]
+    now = datetime.now(UTC).replace(microsecond=0)
+    due = now + timedelta(days=3)
+    back = now + timedelta(days=14)
+
+    c = Calendar()
+    c.add("prodid", "-//pim-tools//test//EN")
+    c.add("version", "2.0")
+    t = Todo()
+    t.add("uid", f"sponge-{tag}")
+    t.add("summary", f"sponge {tag}")
+    t.add("dtstamp", now)
+    t.add("status", "NEEDS-ACTION")
+    t.add("x-chore-rank", "3")
+    t.add("x-chore-every", "P7D")
+    t.add("x-chore-due", due.strftime("%Y%m%dT%H%M%SZ"))
+    c.add_component(t)
+    sponge = cal.save_todo(ical=c.to_ical().decode())
+
+    def marks():
+        todos = cal.todos(include_completed=True)
+        return [x for x in todos if "x-chore-pause" in x.icalendar_component]
+
+    try:
+        pause = store.pause_jobs(lst, None, back)
+        assert pause.until == back and store.pause_of(lst).until == back
+        (mark,) = marks()
+        assert "paused until" in str(mark.icalendar_component["summary"])
+        sponge.load()
+        vt = sponge.icalendar_component
+        assert "x-chore-held" in vt and vt["dtstart"].dt == back
+        assert store.sweep(lst) == 0  # a second pass rewrites nothing
+        assert all("paused" not in x.title for x in store.list_tasks(lst, include_completed=True))
+
+        # tick the pause as a phone would: the job gets back what it had left
+        mark.icalendar_component["status"] = "COMPLETED"
+        mark.icalendar_component.add("completed", datetime.now(UTC).replace(microsecond=0))
+        mark.save()
+        assert store.sweep(lst) >= 1
+        sponge.load()
+        vt = sponge.icalendar_component
+        assert "x-chore-held" not in vt
+        assert timedelta(0) <= vt["dtstart"].dt - due < timedelta(minutes=2)
+        store.sweep(lst)
+        assert marks() == [] and store.pause_of(lst) is None
+    finally:
+        sponge.delete()
+        for x in marks():
+            x.delete()

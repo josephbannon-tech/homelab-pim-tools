@@ -8,8 +8,9 @@ import asyncio
 import contextlib
 import logging
 import os
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from functools import lru_cache
+from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi_mcp import FastApiMCP
@@ -32,17 +33,20 @@ from .models import (
     Event,
     EventList,
     EventRef,
+    JobPause,
     MealPlanRequest,
     MoveEventRequest,
     MoveEventResult,
     Note,
     NoteList,
+    PauseJobsRequest,
     Recipe,
     RecipeChangeRequest,
     RecipeEditResult,
     RecipeList,
     RecipeNoteRequest,
     RecipeTagRequest,
+    ResumeJobsRequest,
     ShoppingRequest,
     ShoppingResult,
     Task,
@@ -50,6 +54,7 @@ from .models import (
 )
 from .notes import BadName, NoNotes, NoSuchNote, NoteFile, Notes
 from .recipes import Doc, Exists, NoRecipes, NoSuchRecipe, Recipes, Refused
+from .repeat import Pause
 from .store import NotFound, Store, Unsupported
 from .telemetry import configure as configure_telemetry
 
@@ -184,7 +189,7 @@ def health() -> dict[str, str]:
         "in the order to do them: the first one is the next job. A one-off task on that "
         "list (one with no 'repeats') has its place in the same order and closes for good "
         "when completed. With include_completed, jobs that are done for now follow as "
-        "completed."
+        "completed. 'pause' is set when the repeating jobs are paused or a pause is booked."
     ),
     response_model=TaskList,
 )
@@ -197,7 +202,77 @@ def list_tasks(
         tasks = store.list_tasks(list_name, include_completed=include_completed)
     except NotFound as e:
         raise _no_such_list(e, store) from e
-    return TaskList(list=list_name, open=sum(not t.completed for t in tasks), tasks=tasks)
+    return TaskList(
+        list=list_name,
+        open=sum(not t.completed for t in tasks),
+        tasks=tasks,
+        pause=_pause(list_name, store.pause_of(list_name), store.now()),
+    )
+
+
+# The pause tools take days; a day starts at midnight where the user lives.
+HOME_ZONE = ZoneInfo(os.environ.get("PIM_HOME_ZONE", "Europe/London"))
+
+
+def _midnight(day: date | None) -> datetime | None:
+    return datetime.combine(day, time.min, tzinfo=HOME_ZONE) if day else None
+
+
+def _pause(list_name: str, pause: Pause | None, now: datetime) -> JobPause | None:
+    if pause is None:
+        return None
+    return JobPause(
+        list=list_name,
+        paused=pause.active(now),
+        start=pause.start.astimezone(HOME_ZONE),
+        until=pause.until.astimezone(HOME_ZONE) if pause.until else None,
+    )
+
+
+@app.post(
+    "/tasks/pause",
+    tags=["tasks"],
+    operation_id="pause_jobs",
+    summary="Pause a list's repeating jobs while the user is away",
+    description=(
+        "Puts the repeating jobs on a list (for example 'chores') on hold, for when the "
+        "user is away and the jobs are not building up. While paused none of them is due, "
+        "and when the pause ends each job carries on from where it stopped: the time away "
+        "does not count. Jobs fixed to a date (birthdays) and one-off tasks are not paused. "
+        "Give 'start' for a pause that begins on a later day and 'until' for the day the "
+        "user is back; with no 'until' it lasts until resume_jobs. Call it again to change "
+        "the return day: a pause already in force keeps its start."
+    ),
+    response_model=JobPause,
+)
+def pause_jobs(req: PauseJobsRequest, store: Store = Depends(get_store)) -> JobPause:
+    try:
+        pause = store.pause_jobs(req.list, _midnight(req.start), _midnight(req.until))
+    except NotFound as e:
+        raise _no_such_list(e, store) from e
+    except Unsupported as e:
+        raise HTTPException(422, str(e)) from e
+    return _pause(req.list, pause, store.now())
+
+
+@app.post(
+    "/tasks/resume",
+    tags=["tasks"],
+    operation_id="resume_jobs",
+    summary="End a pause on a list's repeating jobs",
+    description=(
+        "Ends the pause on a list of repeating jobs now, or cancels one that has not "
+        "started. Each job carries on from where it stopped. Does nothing when the list "
+        "is not paused."
+    ),
+    response_model=JobPause,
+)
+def resume_jobs(req: ResumeJobsRequest, store: Store = Depends(get_store)) -> JobPause:
+    try:
+        store.resume_jobs(req.list)
+    except NotFound as e:
+        raise _no_such_list(e, store) from e
+    return JobPause(list=req.list, paused=False)
 
 
 @app.post(
