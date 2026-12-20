@@ -36,6 +36,7 @@ def configure(app: FastAPI) -> bool:
     provider = TracerProvider(resource=resource)
     provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
     trace.set_tracer_provider(provider)
-    # /health is probed every few seconds by kubelet and blackbox; keep it out.
-    FastAPIInstrumentor.instrument_app(app, excluded_urls="health")
+    # /health is probed every few seconds by kubelet and blackbox, /metrics is
+    # scraped; keep both out.
+    FastAPIInstrumentor.instrument_app(app, excluded_urls="health,metrics")
     return True

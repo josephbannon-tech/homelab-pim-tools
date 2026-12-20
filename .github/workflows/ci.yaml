@@ -28,9 +28,22 @@ jobs:
       - run: ruff format --check .
       - run: pytest -q
 
+  live:
+    name: Live CalDAV (Radicale)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      # The version the deployment runs. The unit tests use an in-memory
+      # store; this job proves the same operations against a real server.
+      - run: pip install -e ".[dev]" radicale==3.8.1
+      - run: tests/live_radicale.sh
+
   image:
     name: Build, scan, push
-    needs: test
+    needs: [test, live]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6

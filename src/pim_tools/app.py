@@ -13,9 +13,10 @@ from functools import lru_cache
 from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi.responses import PlainTextResponse
 from fastapi_mcp import FastApiMCP
 
-from . import __version__
+from . import __version__, sweeper
 from .auth import BearerAuth
 from .models import (
     AddEventRequest,
@@ -56,6 +57,7 @@ from .notes import BadName, NoNotes, NoSuchNote, NoteFile, Notes
 from .recipes import Doc, Exists, NoRecipes, NoSuchRecipe, Recipes, Refused
 from .repeat import Pause
 from .store import NotFound, Store, Unsupported
+from .sweeper import SweepState
 from .telemetry import configure as configure_telemetry
 
 log = logging.getLogger("pim_tools")
@@ -67,6 +69,8 @@ SWEEP_LISTS = tuple(
     s.strip() for s in os.environ.get("PIM_SWEEP_LISTS", "").split(",") if s.strip()
 )
 SWEEP_SECONDS = float(os.environ.get("PIM_SWEEP_SECONDS", "300"))
+# After a failed pass (the CalDAV server not answering yet), try again sooner.
+SWEEP_RETRY_SECONDS = float(os.environ.get("PIM_SWEEP_RETRY_SECONDS", "30"))
 
 # Which groups of tools this instance serves. One image runs as two services:
 # the cluster one serves the calendar, task lists and notes; one beside the
@@ -78,26 +82,19 @@ TOOLSETS = frozenset(
 RECIPES_SHOPPING_LIST = os.environ.get("RECIPES_SHOPPING_LIST", "shopping")
 
 
-def sweep_once(store: Store, lists: tuple[str, ...] = SWEEP_LISTS) -> int:
-    """One pass over the configured lists. A list that fails is logged and
-    skipped; the next pass tries again."""
-    rewritten = 0
-    for name in lists:
-        try:
-            rewritten += store.sweep(name)
-        except Exception:
-            log.exception("sweep of %s failed", name)
-    return rewritten
+SWEEP = SweepState()
 
 
 @contextlib.asynccontextmanager
 async def lifespan(_: FastAPI):
-    async def loop() -> None:
-        while True:
-            await asyncio.to_thread(sweep_once, get_store())
-            await asyncio.sleep(SWEEP_SECONDS)
-
-    task = asyncio.create_task(loop()) if SWEEP_LISTS else None
+    # Globals are read here, when the app starts, so a test can set them.
+    task = (
+        asyncio.create_task(
+            sweeper.run(SWEEP, get_store, SWEEP_LISTS, SWEEP_SECONDS, SWEEP_RETRY_SECONDS)
+        )
+        if SWEEP_LISTS
+        else None
+    )
     try:
         yield
     finally:
@@ -175,6 +172,13 @@ def _no_such_list(name: NotFound, store: Store) -> HTTPException:
 @app.get("/health", include_in_schema=False)
 def health() -> dict[str, str]:
     return {"status": "ok", "version": __version__}
+
+
+@app.get("/metrics", include_in_schema=False)
+def metrics() -> PlainTextResponse:
+    """The sweep heartbeat for Prometheus. Open like /health: it holds four
+    numbers and no data from the store."""
+    return PlainTextResponse(SWEEP.metrics(), media_type="text/plain; version=0.0.4")
 
 
 @app.get(

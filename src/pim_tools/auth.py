@@ -1,7 +1,7 @@
 """Shared-secret bearer auth, one gate in front of both doors (REST and MCP).
 
-With PIM_TOOLS_TOKEN set, every request except the health probe and the
-OpenAPI document must carry `Authorization: Bearer <token>`. Unset, the
+With PIM_TOOLS_TOKEN set, every request except the health probe, the
+metrics page and the OpenAPI document must carry `Authorization: Bearer <token>`. Unset, the
 server is open, which is the v1 posture (ClusterIP, in-cluster callers only).
 
 This is a shared secret, not identity. It exists so the service can sit on a
@@ -25,7 +25,8 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 ENV_VAR = "PIM_TOOLS_TOKEN"
 # /openapi.json stays open: Open WebUI fetches the spec before it has a reason
 # to send a key, and the document holds nothing secret.
-EXEMPT_PATHS = frozenset({"/health", "/openapi.json", "/docs", "/redoc"})
+# /metrics is the sweep heartbeat: counts and one timestamp, nothing from the store.
+EXEMPT_PATHS = frozenset({"/health", "/metrics", "/openapi.json", "/docs", "/redoc"})
 
 
 class BearerAuth:
